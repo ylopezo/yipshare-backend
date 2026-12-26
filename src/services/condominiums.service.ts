@@ -14,7 +14,7 @@ import {
   userRoles,
   users,
 } from "@/db/schema.ts";
-import { and, eq, getTableColumns, ilike, isNull, ne, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { ConflictError, NotFoundError } from "@/utils/errors";
 import * as z from "zod";
 import {
@@ -24,6 +24,7 @@ import {
   UpdateCondominiumRequest,
 } from "@/schema/condominiums.schema.ts";
 import { getRoleByNameService } from "@/services/roles.service.ts";
+import { notifyCondominiumAdmins, type Tx } from "@/services/notifications.service.ts";
 import { deleteFileService } from "@/services/uploads.service.ts";
 import { env } from "@/env.ts";
 import type {
@@ -141,8 +142,6 @@ export const getCondominiumDocuments = async (id: string) => {
     ? DOCUMENT_TYPES.map((type) => ({ type, id: documentId(row[type]) }))
     : [];
 };
-
-type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 const discardDocuments = async (tx: Tx, id: string) => {
   const [row] = await tx
@@ -424,19 +423,26 @@ export const requestJoin = async (
     .limit(1);
   if (member) throw new ConflictError("Already a member");
 
-  const [pending] = await db
-    .insert(pendingCondominiumMembers)
-    .values({
-      userId,
-      condominiumId,
-      unit,
-      suggestedUnitId: unitId ?? suggested?.id ?? null,
-    })
-    .onConflictDoNothing()
-    .returning();
-  if (!pending) throw new ConflictError("Request already pending");
+  return db.transaction(async (tx) => {
+    const [pending] = await tx
+      .insert(pendingCondominiumMembers)
+      .values({
+        userId,
+        condominiumId,
+        unit,
+        suggestedUnitId: unitId ?? suggested?.id ?? null,
+      })
+      .onConflictDoNothing()
+      .returning();
+    if (!pending) throw new ConflictError("Request already pending");
 
-  return pending;
+    await notifyCondominiumAdmins(tx, condominiumId, userId, {
+      header: "Nueva solicitud de ingreso",
+      body: `Un vecino quiere unirse a «${condominium.name}» (Dpto/Casa ${unit}).`,
+      action: { type: "join_requested", condominiumId },
+    });
+    return pending;
+  });
 };
 
 export const getMembers = async (condominiumId: string) => {
@@ -449,6 +455,7 @@ export const getMembers = async (condominiumId: string) => {
       paternalSurname: users.paternalSurname,
       phoneNumber: users.phoneNumber,
       computedRating: users.computedRating,
+      profilePicture: users.profile_picture,
       unitId: condominiumUnits.condominiumUnitId,
       unitName: condominiumUnits.name,
       isAdmin: sql<boolean>`EXISTS (SELECT 1 FROM ${userRoles} INNER JOIN ${roles} ON ${roles.roleId} = ${userRoles.roleId}
@@ -495,6 +502,7 @@ export const getPendingMembers = async (condominiumId: string) => {
       maternalSurname: users.maternalSurname,
       phoneNumber: users.phoneNumber,
       computedRating: users.computedRating,
+      profilePicture: users.profile_picture,
       unit: pendingCondominiumMembers.unit,
       suggestedUnitId: pendingCondominiumMembers.suggestedUnitId,
     })
@@ -510,6 +518,7 @@ export const approveMember = async (
 ) => {
   if (unitId) await getUnitById(condominiumId, unitId);
   const residentRole = await getRoleByNameService("resident");
+  const { name } = await getCondominiumById(condominiumId);
 
   await db.transaction(async (tx) => {
     const [pending] = await tx
@@ -544,13 +553,14 @@ export const approveMember = async (
     await tx.insert(notifications).values({
       userId,
       header: "Solicitud aceptada",
-      body: "Tu solicitud para unirte al condominio fue aceptada.",
+      body: `Tu solicitud para unirte a «${name}» fue aceptada.`,
       action: { type: "join_approved", condominiumId },
     });
   });
 };
 
 export const rejectMember = async (condominiumId: string, userId: string) => {
+  const { name } = await getCondominiumById(condominiumId);
   await db.transaction(async (tx) => {
     const [pending] = await tx
       .delete(pendingCondominiumMembers)
@@ -566,7 +576,7 @@ export const rejectMember = async (condominiumId: string, userId: string) => {
     await tx.insert(notifications).values({
       userId,
       header: "Solicitud rechazada",
-      body: "Tu solicitud para unirte al condominio fue rechazada.",
+      body: `Tu solicitud para unirte a «${name}» fue rechazada.`,
       action: { type: "join_rejected", condominiumId },
     });
   });
@@ -600,23 +610,37 @@ export const setLoanAccess = async (
     .limit(1);
   if (!permission) throw new NotFoundError("Permission not found");
 
-  await db
-    .delete(permissionOverrides)
-    .where(
-      and(
-        eq(permissionOverrides.userId, userId),
-        eq(permissionOverrides.condominiumId, condominiumId),
-        eq(permissionOverrides.permissionId, permission.permissionId),
-      ),
-    );
-  if (!allowed) {
-    await db.insert(permissionOverrides).values({
-      userId,
-      condominiumId,
-      permissionId: permission.permissionId,
-      allowed: false,
-    });
-  }
+  const changed = (await canRequestLoans(userId, condominiumId)) !== allowed;
+
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(permissionOverrides)
+      .where(
+        and(
+          eq(permissionOverrides.userId, userId),
+          eq(permissionOverrides.condominiumId, condominiumId),
+          eq(permissionOverrides.permissionId, permission.permissionId),
+        ),
+      );
+    if (!allowed) {
+      await tx.insert(permissionOverrides).values({
+        userId,
+        condominiumId,
+        permissionId: permission.permissionId,
+        allowed: false,
+      });
+    }
+    if (changed) {
+      await tx.insert(notifications).values({
+        userId,
+        header: allowed ? "Préstamos activados" : "Préstamos bloqueados",
+        body: allowed
+          ? "El administrador te permitió volver a pedir artículos."
+          : "El administrador bloqueó tu permiso para pedir artículos.",
+        action: { type: allowed ? "loan_access_granted" : "loan_access_revoked", condominiumId },
+      });
+    }
+  });
 };
 
 export const canRequestLoans = async (
@@ -648,6 +672,7 @@ export const removeMember = async (
   adminId: string,
 ) => {
   if (userId === adminId) throw new ConflictError("You can't remove yourself");
+  const { name } = await getCondominiumById(condominiumId);
 
   await db.transaction(async (tx) => {
     const removed = await tx
@@ -680,6 +705,41 @@ export const removeMember = async (
           isNull(articles.deletedAt),
         ),
       );
+
+    const dropped = await tx
+      .update(loans)
+      .set({ state: "rejected" })
+      .where(
+        and(
+          eq(loans.state, "pending"),
+          or(eq(loans.lenderId, userId), eq(loans.userId, userId)),
+          inArray(
+            loans.articleId,
+            tx
+              .select({ id: articles.articleId })
+              .from(articles)
+              .where(eq(articles.condominiumId, condominiumId)),
+          ),
+        ),
+      )
+      .returning({ loanId: loans.loanId, lenderId: loans.lenderId, borrowerId: loans.userId });
+
+    await tx.insert(notifications).values([
+      {
+        userId,
+        header: "Saliste del condominio",
+        body: `El administrador te dio de baja de «${name}».`,
+        action: { type: "member_removed", condominiumId },
+      },
+      ...dropped
+        .filter((loan) => loan.lenderId === userId)
+        .map((loan) => ({
+          userId: loan.borrowerId,
+          header: "Solicitud cancelada",
+          body: "El dueño del artículo que pediste ya no está en el condominio, así que tu solicitud se canceló.",
+          action: { type: "loan_rejected", loanId: loan.loanId, condominiumId },
+        })),
+    ]);
   });
 };
 

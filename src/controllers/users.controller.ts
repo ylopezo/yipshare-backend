@@ -99,7 +99,7 @@ export const modifyUserSelf = async (req: AuthorizedRequest, res: Response, next
             requestBody.phoneNumber,
             requestBody.username,
             requestBody.password,
-            requestBody.currentPassword);
+            requestBody.currentPassword ?? '');
         return res.status(200).json(user);
     } catch (error) {
         next(error);

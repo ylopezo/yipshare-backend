@@ -61,11 +61,16 @@ export const createLoanService = async (userId: string, {articleId, requestText,
     if (!member && !role) throw new ForbiddenError('Not a member of this condominium');
     if (!(await canRequestLoans(userId, article.condominiumId))) throw new ForbiddenError('Loan access revoked');
 
-    const [pending] = await db.select({id: loans.loanId}).from(loans)
-        .where(and(eq(loans.userId, userId), eq(loans.articleId, articleId), eq(loans.state, 'pending'))).limit(1);
-    if (pending) throw new ConflictError('Request already pending');
-
     return db.transaction(async (tx) => {
+        const [available] = await tx.select({id: articles.articleId}).from(articles)
+            .where(and(eq(articles.articleId, articleId), isNull(articles.deletedAt), eq(articles.availability, 'available')))
+            .for('update');
+        if (!available) throw new ConflictError('Article is not available');
+
+        const [pending] = await tx.select({id: loans.loanId}).from(loans)
+            .where(and(eq(loans.userId, userId), eq(loans.articleId, articleId), eq(loans.state, 'pending'))).limit(1);
+        if (pending) throw new ConflictError('Request already pending');
+
         const [loan] = await tx.insert(loans)
             .values({lenderId: article.lendingUser, userId, articleId, requestText, days})
             .returning(safeLoanFields);
@@ -149,7 +154,10 @@ export const answerLoanRequestService = async (lenderId: string, loanId: string,
         if (!loan) throw new ConflictError('Loan request is not pending');
 
         if (answer === 'accepted') {
-            await tx.update(articles).set({availability: 'not_available'}).where(eq(articles.articleId, loan.articleId));
+            const [reserved] = await tx.update(articles).set({availability: 'not_available'})
+                .where(and(eq(articles.articleId, loan.articleId), eq(articles.availability, 'available')))
+                .returning({id: articles.articleId});
+            if (!reserved) throw new ConflictError('Article is not available');
         }
         await tx.insert(notifications).values({
             userId: loan.userId,
@@ -161,6 +169,24 @@ export const answerLoanRequestService = async (lenderId: string, loanId: string,
         });
     });
     return getLoanFromIdSelfService(lenderId, loanId);
+}
+
+export const cancelLoanRequestService = async (userId: string, loanId: string) => {
+    await db.transaction(async (tx) => {
+        const [loan] = await tx.delete(loans)
+            .where(and(eq(loans.loanId, loanId), eq(loans.userId, userId), eq(loans.state, 'pending')))
+            .returning();
+        if (!loan) throw new ConflictError('Loan request is not pending');
+
+        const [article] = await tx.select({name: articles.name, condominiumId: articles.condominiumId})
+            .from(articles).where(eq(articles.articleId, loan.articleId));
+        await tx.insert(notifications).values({
+            userId: loan.lenderId,
+            header: 'Solicitud cancelada',
+            body: `Un vecino canceló su solicitud de «${article!.name}».`,
+            action: {type: 'loan_cancelled', loanId, condominiumId: article!.condominiumId},
+        });
+    });
 }
 
 export const generateVerificationCodeService = async (lenderId: string, loanId: string) => {
@@ -212,6 +238,17 @@ export const confirmCodeService = async (userId: string, loanId: string, verific
         if (!loan) throw new ConflictError('Loan state changed or confirmation code expired. Please try again.');
 
         if (returning) await tx.update(articles).set({availability: 'available'}).where(eq(articles.articleId, loan.articleId));
+
+        const [article] = await tx.select({name: articles.name, condominiumId: articles.condominiumId})
+            .from(articles).where(eq(articles.articleId, loan.articleId));
+        await tx.insert(notifications).values({
+            userId: loan.lenderId,
+            header: returning ? 'Devolución confirmada' : 'Entrega confirmada',
+            body: returning
+                ? `Se confirmó la devolución de «${article!.name}».`
+                : `Se confirmó la entrega de «${article!.name}».`,
+            action: {type: returning ? 'loan_returned' : 'loan_delivered', loanId, condominiumId: article!.condominiumId},
+        });
     });
     return getLoanFromIdSelfService(userId, loanId);
 }

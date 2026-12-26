@@ -1,8 +1,22 @@
 import {db} from "@/db/db.ts";
 import {NotFoundError} from "@/utils/errors";
 import type {JsonValue} from "@/types/util";
-import {notifications} from "@/db/schema.ts";
-import {and, desc, eq, isNull, sql} from "drizzle-orm";
+import {notifications, roles, userRoles} from "@/db/schema.ts";
+import {and, desc, eq, isNull, ne, sql} from "drizzle-orm";
+
+export type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+export const notifyCondominiumAdmins = async (tx: Tx, condominiumId: string, exceptUserId: string,
+                                              notification: {header: string, body: string, action: JsonValue}) => {
+    const admins = await tx.selectDistinct({userId: userRoles.userId}).from(userRoles)
+        .innerJoin(roles, eq(roles.roleId, userRoles.roleId))
+        .where(and(
+            eq(userRoles.condominiumId, condominiumId),
+            eq(roles.name, 'condominium_admin'),
+            ne(userRoles.userId, exceptUserId),
+        ));
+    if (admins.length) await tx.insert(notifications).values(admins.map(({userId}) => ({userId, ...notification})));
+}
 
 export const getNotificationsService = async (userId: string) => db
     .select({

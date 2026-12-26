@@ -10,6 +10,10 @@ export const ReportParams = z.object({
     reportId: z.uuid(),
 });
 
+export const MyReportsQuery = z.object({
+    condominiumId: z.uuid().optional(),
+});
+
 export const UpdateReportStateRequest = z.strictObject({
     state: z.enum(['pending', 'in_review', 'resolved']),
 });

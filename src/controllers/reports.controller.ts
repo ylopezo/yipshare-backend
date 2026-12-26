@@ -1,9 +1,9 @@
 import type {Response, NextFunction} from "express";
 import type {AuthorizedRequest} from "@/middlewares/authorization.middleware.ts";
-import {CreateReportRequest, ReportParams, UpdateReportStateRequest} from "@/schema/reports.schema.ts";
+import {CreateReportRequest, MyReportsQuery, ReportParams, UpdateReportStateRequest} from "@/schema/reports.schema.ts";
 import {CondominiumIdParams} from "@/schema/condominiums.schema.ts";
 import {UserIdParams} from "@/schema/users.schema.ts";
-import {createReport, getReportsAboutLoan, getCondominiumReports, updateReportState} from "@/services/reports.service.ts";
+import {createReport, getAuthoredReports, getReportsAboutLoan, getCondominiumReports, updateReportState} from "@/services/reports.service.ts";
 import type {ReportImgsHandles} from "@/routes/reports.routes.ts";
 
 export const postReport = async (req: AuthorizedRequest<{fileHandles: ReportImgsHandles}>, res: Response, next: NextFunction) => {
@@ -19,6 +19,15 @@ export const postReport = async (req: AuthorizedRequest<{fileHandles: ReportImgs
 export const getMyReports = async (req: AuthorizedRequest, res: Response, next: NextFunction) => {
     try{
         return res.status(200).json(await getReportsAboutLoan(req.session.userId));
+    } catch (error) {
+        next(error);
+    }
+}
+
+export const getMyAuthoredReports = async (req: AuthorizedRequest, res: Response, next: NextFunction) => {
+    try {
+        const {condominiumId} = MyReportsQuery.parse(req.query);
+        return res.status(200).json(await getAuthoredReports(req.session.userId, condominiumId));
     } catch (error) {
         next(error);
     }

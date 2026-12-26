@@ -2,7 +2,7 @@ import type {AuthorizedRequest} from "@/middlewares/authorization.middleware.ts"
 import type {NextFunction, Response} from "express";
 import {LoanQueryRequest, LoanRequest, MyLoansQuery, VerificationCodeBody} from "@/schema/loans.schema.ts";
 import {
-    answerLoanRequestService, confirmCodeService, createLoanService, generateVerificationCodeService,
+    answerLoanRequestService, cancelLoanRequestService, confirmCodeService, createLoanService, generateVerificationCodeService,
     getAllLoansFromCondominium, getAllLoansService, getLoanFromIdSelfService, getLoanFromIdService,
     getMyLentLoansService, getMyLoansService
 } from "@/services/loans.service.ts";
@@ -92,6 +92,16 @@ export const markRejected = async (req: AuthorizedRequest, res: Response, next: 
     try {
         const data = LoanQueryRequest.parse(req.params);
         return res.status(200).json(await answerLoanRequestService(req.session.userId, data.id, 'rejected'));
+    } catch (error) {
+        next(error);
+    }
+}
+
+export const cancelLoan = async (req: AuthorizedRequest, res: Response, next: NextFunction) => {
+    try {
+        const data = LoanQueryRequest.parse(req.params);
+        await cancelLoanRequestService(req.session.userId, data.id);
+        return res.status(204).end();
     } catch (error) {
         next(error);
     }

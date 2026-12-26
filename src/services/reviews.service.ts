@@ -1,5 +1,5 @@
 import {db} from "@/db/db.ts";
-import {loans, reviews, users} from "@/db/schema.ts";
+import {loans, notifications, reviews, users} from "@/db/schema.ts";
 import {and, desc, eq, sql} from "drizzle-orm";
 import {ConflictError, ForbiddenError, NotFoundError} from "@/utils/errors";
 import * as z from "zod";
@@ -36,6 +36,14 @@ export const createReview = async (authorId: string, {loanId, stars, comment}: C
         await tx.update(users)
             .set({computedRating: sql`(SELECT ROUND(AVG(${reviews.rating}) * 10) FROM ${reviews} WHERE ${reviews.reviewedId} = ${reviewedId})`})
             .where(eq(users.userId, reviewedId));
+        const [article] = await tx.select({name: articles.name, condominiumId: articles.condominiumId})
+            .from(articles).where(eq(articles.articleId, loan.articleId));
+        await tx.insert(notifications).values({
+            userId: reviewedId,
+            header: 'Recibiste una calificación',
+            body: `Te calificaron con ${stars} de 5 estrellas por el préstamo de «${article!.name}».`,
+            action: {type: 'review_received', loanId, condominiumId: article!.condominiumId},
+        });
         return review;
     });
 };

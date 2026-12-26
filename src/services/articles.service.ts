@@ -1,5 +1,5 @@
 import {db} from "@/db/db.ts";
-import {articleCategories, articles, categories, loans, notifications, condominiumMembers, roles, userRoles, users} from "@/db/schema.ts";
+import {articleCategories, articles, categories, loans, notifications, condominiumMembers, condominiumUnits, roles, userRoles, users} from "@/db/schema.ts";
 import {and, desc, eq, ilike, isNull, sql} from "drizzle-orm";
 import {ConflictError, ForbiddenError, NotFoundError} from "@/utils/errors";
 import * as z from "zod";
@@ -49,6 +49,10 @@ export const listArticles = async (userId: string, condominiumId: string, q: str
         image: articles.image,
         ownerId: articles.lendingUser,
         owner: users.username,
+        ownerPicture: users.profile_picture,
+        ownerUnit: sql<string | null>`(SELECT ${condominiumUnits.name} FROM ${condominiumMembers}
+            INNER JOIN ${condominiumUnits} ON ${condominiumUnits.condominiumUnitId} = ${condominiumMembers.condominiumUnitId}
+            WHERE ${condominiumMembers.userId} = ${articles.lendingUser} AND ${condominiumMembers.condominiumId} = ${articles.condominiumId} LIMIT 1)`,
         rating: sql<number>`${users.computedRating}::float8 / 10`,
         category: categories.name,
     })
